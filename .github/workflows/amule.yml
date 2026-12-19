@@ -18,6 +18,7 @@ jobs:
     timeout-minutes: 360
     env:
       ED2K_LINK: ${{ inputs.link || github.event.client_payload.seed }}
+      AMULE_ROOT: ${{ github.workspace }}/amule
 
     steps:
       - name: Validate ED2K file link
@@ -38,13 +39,24 @@ jobs:
           sudo apt-get install -y amule-daemon
           aws --version
 
+      - name: Maximize build space
+        uses: easimon/maximize-build-space@c28619d8999a147d5e09c1199f84ff6af6ad5794 # master
+        with:
+          root-reserve-mb: 512
+          swap-size-mb: 1024
+          remove-dotnet: 'true'
+          remove-android: 'true'
+          remove-haskell: 'true'
+          remove-docker-images: 'true'
+          remove-codeql: 'true'
+
       - name: Configure aMule and load network bootstrap
         env:
           INIT_CREDENTIALS: ${{ secrets.INIT }}
           S3_ENDPOINT_URL: ${{ secrets.S3_ENDPOINT_URL }}
         run: |
           umask 077
-          root="$RUNNER_TEMP/amule"
+          root="$AMULE_ROOT"
           mkdir -p "$root/config" "$root/temp" "$root/incoming"
           credentials=$(mktemp)
           trap 'rm -f "$credentials"' EXIT
@@ -79,7 +91,7 @@ jobs:
 
       - name: Download ED2K file
         run: |
-          root="$RUNNER_TEMP/amule"
+          root="$AMULE_ROOT"
           amuled --config-dir="$root/config" "$ED2K_LINK" > "$root/amuled.log" 2>&1 &
           daemon=$!
           stop_daemon() {
@@ -112,4 +124,4 @@ jobs:
           if [ -n "$S3_ENDPOINT_URL" ]; then
             endpoint=(--endpoint-url "$S3_ENDPOINT_URL")
           fi
-          aws "${endpoint[@]}" s3 cp "$RUNNER_TEMP/amule/incoming/" s3://aria-output/ --recursive --only-show-errors
+          aws "${endpoint[@]}" s3 cp "$AMULE_ROOT/incoming/" s3://aria-output/ --recursive --only-show-errors
