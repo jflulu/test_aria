@@ -1,0 +1,115 @@
+name: ED2K download
+
+on:
+  repository_dispatch:
+    types: [ed2k_download]
+  workflow_dispatch:
+    inputs:
+      link:
+        description: ED2K file link
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      ED2K_LINK: ${{ inputs.link || github.event.client_payload.seed }}
+
+    steps:
+      - name: Validate ED2K file link
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          link = os.environ["ED2K_LINK"]
+          if not re.fullmatch(r"ed2k://\|file\|[^|\x00-\x1f]+\|[1-9][0-9]*\|[0-9A-Fa-f]{32}\|/(?:\|[^\x00-\x1f]*)?", link):
+              sys.exit("Expected an ED2K file link.")
+          PY
+
+      - name: Install aMule
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y amule-daemon
+          aws --version
+
+      - name: Configure aMule and load network bootstrap
+        env:
+          INIT_CREDENTIALS: ${{ secrets.INIT }}
+          S3_ENDPOINT_URL: ${{ secrets.S3_ENDPOINT_URL }}
+        run: |
+          umask 077
+          root="$RUNNER_TEMP/amule"
+          mkdir -p "$root/config" "$root/temp" "$root/incoming"
+          credentials=$(mktemp)
+          trap 'rm -f "$credentials"' EXIT
+          printf '%s' "$INIT_CREDENTIALS" | base64 --decode > "$credentials"
+          export AWS_SHARED_CREDENTIALS_FILE="$credentials"
+          endpoint=()
+          if [ -n "$S3_ENDPOINT_URL" ]; then
+            endpoint=(--endpoint-url "$S3_ENDPOINT_URL")
+          fi
+          for file in server.met nodes.dat; do
+            if ! aws "${endpoint[@]}" s3 cp "s3://aria-config/amule/$file" "$root/config/$file" --only-show-errors; then
+              rm -f "$root/config/$file"
+            fi
+          done
+          if [ ! -s "$root/config/server.met" ] && [ ! -s "$root/config/nodes.dat" ]; then
+            echo 'Provide server.met or nodes.dat in s3://aria-config/amule/.' >&2
+            exit 1
+          fi
+          ec_password_hash=$(openssl rand -hex 32 | tr -d '\n' | md5sum | cut -d ' ' -f 1)
+          cat > "$root/config/amule.conf" <<CONFIG
+          [eMule]
+          IncomingDir=$root/incoming
+          TempDir=$root/temp
+          Autoconnect=1
+          NetworkED2K=1
+          NetworkKademlia=1
+          [ExternalConnect]
+          AcceptExternalConnections=1
+          ECAddress=127.0.0.1
+          ECPassword=$ec_password_hash
+          CONFIG
+
+      - name: Download ED2K file
+        run: |
+          root="$RUNNER_TEMP/amule"
+          amuled --config-dir="$root/config" "$ED2K_LINK" > "$root/amuled.log" 2>&1 &
+          daemon=$!
+          stop_daemon() {
+            kill -TERM "$daemon" 2>/dev/null || true
+          }
+          trap stop_daemon EXIT
+          while kill -0 "$daemon" 2>/dev/null; do
+            completed=$(find "$root/incoming" -maxdepth 1 -type f -print -quit)
+            if [ -n "$completed" ]; then
+              echo 'Download completed.'
+              exit 0
+            fi
+            sleep 15
+          done
+          wait "$daemon" || true
+          echo 'aMule exited before completing the download.' >&2
+          exit 1
+
+      - name: Upload completed file to S3
+        env:
+          OUTPUT_CREDENTIALS: ${{ secrets.OUTPUT }}
+          S3_ENDPOINT_URL: ${{ secrets.S3_ENDPOINT_URL }}
+        run: |
+          umask 077
+          credentials=$(mktemp)
+          trap 'rm -f "$credentials"' EXIT
+          printf '%s' "$OUTPUT_CREDENTIALS" | base64 --decode > "$credentials"
+          export AWS_SHARED_CREDENTIALS_FILE="$credentials"
+          endpoint=()
+          if [ -n "$S3_ENDPOINT_URL" ]; then
+            endpoint=(--endpoint-url "$S3_ENDPOINT_URL")
+          fi
+          aws "${endpoint[@]}" s3 cp "$RUNNER_TEMP/amule/incoming/" s3://aria-output/ --recursive --only-show-errors
